@@ -18,6 +18,7 @@
 - **有界并发**：`JobManager` 使用全局 FIFO 队列 + `asyncio.Semaphore`；队列满返回 `429 + Retry-After`。
 - **可操作的前端**：支持排队位置、取消排队/运行中任务、断线重连提示和 429 友好提示。
 - **完整验证脚本**：端到端冒烟测试 + 20 条工具层评测样本。
+- **一键启动**：`start.cmd` 自动检查并启动 Docker Desktop、Ollama，构建服务、等待健康检查并打开页面。
 
 ---
 
@@ -77,6 +78,8 @@ CodeGuardian/
 ├── agents.py                  # LangGraph：证据包、双 Agent、输出校验、报告汇总
 ├── mcp_server.py              # MCP 工具服务：Bandit / Ruff / AST / Radon / 正则兜底
 ├── smoke_test.py              # 端到端冒烟测试（含并发队列与事件序号断言）
+├── start.ps1                  # 一键启动脚本：Docker / Ollama / 配置 / 健康检查 / 浏览器
+├── start.cmd                  # start.ps1 的双击入口（绕过 PowerShell 执行策略）
 ├── evaluation/
 │   ├── samples.json           # 20 条工具层评测样本
 │   └── run_eval.py            # 工具层召回率评测
@@ -105,7 +108,7 @@ CodeGuardian/
 
 ## 快速开始
 
-### 前置条件
+### 前置条件（只需准备一次）
 
 - Windows 10/11 + Docker Desktop（WSL2）
 - 本机已安装 Ollama
@@ -118,13 +121,46 @@ ollama list
 
 > `api` 通过 `http://host.docker.internal:11434` 访问宿主机 Ollama。若 Docker Desktop 无法直连监听在 `127.0.0.1` 的 Ollama，可将宿主机 `OLLAMA_HOST` 设为 `0.0.0.0:11434` 并重启 Ollama；开放监听时请配合防火墙，只允许本机或 Docker 网段访问。
 
-### 启动
+### 一键启动（推荐）
+
+首次获取代码：
 
 ```powershell
 git clone https://github.com/liuruiqi630/codeguardian.git
 cd codeguardian
+.\start.cmd
+```
 
-# 可选：按需修改模型、队列、超时等配置
+之后日常启动直接**双击 `start.cmd`**，或在 PowerShell 中执行：
+
+```powershell
+.\start.ps1
+```
+
+脚本会自动完成：
+
+1. 检查 Docker 引擎；未运行则尝试启动 Docker Desktop，并等待引擎就绪；
+2. 检查 Ollama；未运行则尝试启动，并等待 `11434` 就绪；
+3. 检查模型（缺少时询问是否 `ollama pull`）；
+4. 缺失 `.env` 时自动从 `.env.example` 复制；
+5. 执行 `docker compose up -d --build`；
+6. 等待 `/healthz` 的 `api`、`ollama`、`model_present` 全部正常；
+7. 打开 `http://127.0.0.1:8080`。
+
+可选参数：
+
+```powershell
+.\start.ps1 -PullModel   # 模型缺失时自动下载，不弹出询问
+.\start.ps1 -NoBrowser   # 不自动打开浏览器
+```
+
+> `start.cmd` 以 `-ExecutionPolicy Bypass` 调用 `powershell.exe`，无需手动修改系统 PowerShell 执行策略。
+> 停止服务：`docker compose down`。
+
+### 手动启动（脚本不可用时）
+
+```powershell
+# 可选：默认配置可直接启动；需要自定义模型/队列/超时等再复制
 Copy-Item .env.example .env
 
 # 构建并启动三个服务
