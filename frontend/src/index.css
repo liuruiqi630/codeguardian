@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+}
+
+code,
+pre,
+textarea {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Consolas, monospace;
+}
+
+/* ---------- Markdown 排版 ---------- */
+.md-body {
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: #cbd5e1;
+  word-break: break-word;
+}
+
+.md-body h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.15rem;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.md-body h2 {
+  margin: 1rem 0 0.5rem;
+  font-size: 1.02rem;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.md-body h3 {
+  margin: 0.75rem 0 0.4rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #dbe4ef;
+}
+
+.md-body p {
+  margin: 0.5rem 0;
+}
+
+.md-body ul,
+.md-body ol {
+  margin: 0.5rem 0 0.5rem 1.25rem;
+  list-style: disc;
+}
+
+.md-body ol {
+  list-style: decimal;
+}
+
+.md-body li {
+  margin: 0.25rem 0;
+}
+
+.md-body strong {
+  color: #e2e8f0;
+}
+
+.md-body a {
+  color: #38bdf8;
+  text-decoration: underline;
+}
+
+.md-body blockquote {
+  margin: 0.75rem 0;
+  border-left: 3px solid #334155;
+  padding-left: 0.75rem;
+  color: #94a3b8;
+}
+
+.md-body hr {
+  margin: 1rem 0;
+  border-color: #1e293b;
+}
+
+.md-body table {
+  margin: 0.75rem 0;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.md-body th,
+.md-body td {
+  border: 1px solid #1e293b;
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.md-body th {
+  background: #0f172a;
+  color: #cbd5e1;
+}
+
+/* ---------- shiki 代码块 ---------- */
+.shiki-block pre {
+  margin: 0;
+  padding: 1rem;
+  overflow-x: auto;
+  border: 1px solid #1e293b;
+  border-radius: 0.5rem;
+  font-size: 12.5px;
+  line-height: 1.6;
+}

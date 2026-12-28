@@ -1,0 +1,22 @@
+# 本地配置，含模型名与 pip 镜像地址
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 测试与临时产物
+smoke_test.log
+container_report.txt
+req.json
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/

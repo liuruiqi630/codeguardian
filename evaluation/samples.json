@@ -1,0 +1,122 @@
+[
+  {
+    "name": "eval 执行表达式",
+    "category": "security",
+    "code": "def f(x):\n    return eval(x)\n",
+    "expect": ["B307"]
+  },
+  {
+    "name": "exec 执行代码",
+    "category": "security",
+    "code": "def f(x):\n    exec(x)\n",
+    "expect": ["B102"]
+  },
+  {
+    "name": "os.system 命令执行",
+    "category": "security",
+    "code": "import os\n\ndef f(cmd):\n    os.system(cmd)\n",
+    "expect": ["B605"]
+  },
+  {
+    "name": "subprocess shell=True",
+    "category": "security",
+    "code": "import subprocess\n\ndef f(name):\n    subprocess.run('echo ' + name, shell=True)\n",
+    "expect": ["B602"]
+  },
+  {
+    "name": "硬编码密码",
+    "category": "security",
+    "code": "def login(u, p):\n    password = 'Sup3rS3cret'\n    return p == password\n",
+    "expect": ["B105"]
+  },
+  {
+    "name": "pickle 反序列化",
+    "category": "security",
+    "code": "import pickle\n\ndef load(data):\n    return pickle.loads(data)\n",
+    "expect": ["B301"]
+  },
+  {
+    "name": "yaml.load 不安全",
+    "category": "security",
+    "code": "import yaml\n\ndef load(text):\n    return yaml.load(text)\n",
+    "expect": ["B506"]
+  },
+  {
+    "name": "关闭 TLS 校验",
+    "category": "security",
+    "code": "import requests\n\ndef get(url):\n    return requests.get(url, verify=False)\n",
+    "expect": ["B501"]
+  },
+  {
+    "name": "SQL 字符串拼接",
+    "category": "security",
+    "code": "def get(cursor, name):\n    query = \"SELECT * FROM t WHERE n='\" + name + \"'\"\n    return cursor.execute(query)\n",
+    "expect": ["B608"]
+  },
+  {
+    "name": "requests 未设超时",
+    "category": "security",
+    "code": "import requests\n\ndef get(url):\n    return requests.get(url)\n",
+    "expect": ["B113"]
+  },
+  {
+    "name": "未使用的导入",
+    "category": "quality",
+    "code": "import os\n\ndef f():\n    return 1\n",
+    "expect": ["F401"]
+  },
+  {
+    "name": "未定义的名字",
+    "category": "quality",
+    "code": "def f():\n    return undefined_name\n",
+    "expect": ["F821"]
+  },
+  {
+    "name": "裸 except",
+    "category": "quality",
+    "code": "def f():\n    try:\n        return 1\n    except:\n        return 0\n",
+    "expect": ["E722"]
+  },
+  {
+    "name": "赋值但未使用",
+    "category": "quality",
+    "code": "def f():\n    unused = 42\n    return 0\n",
+    "expect": ["F841"]
+  },
+  {
+    "name": "f-string 无占位符",
+    "category": "quality",
+    "code": "def f():\n    return f\"hello\"\n",
+    "expect": ["F541"]
+  },
+  {
+    "name": "与 None 用 ==",
+    "category": "quality",
+    "code": "def f(x):\n    if x == None:\n        return True\n    return False\n",
+    "expect": ["E711"]
+  },
+  {
+    "name": "import 不在顶部",
+    "category": "quality",
+    "code": "VALUE = 1\nimport os\n\ndef f():\n    return os.getcwd()\n",
+    "expect": ["E402"]
+  },
+  {
+    "name": "重复定义未使用的名字",
+    "category": "quality",
+    "code": "def f():\n    return 1\n\ndef f():\n    return 2\n",
+    "expect": ["F811"]
+  },
+  {
+    "name": "not in 判断写法",
+    "category": "quality",
+    "code": "def f(x):\n    if not x in [1, 2]:\n        return True\n    return False\n",
+    "expect": ["E713"]
+  },
+  {
+    "name": "布尔比较写法",
+    "category": "quality",
+    "code": "def f(x):\n    if x == True:\n        return 1\n    return 0\n",
+    "expect": ["E712"]
+  }
+]

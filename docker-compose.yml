@@ -1,0 +1,94 @@
+name: codeguardian
+
+# ============================================================
+# C2 混合部署：Ollama 运行在宿主机，api / mcp-server 运行在容器
+#
+#   Windows 宿主机
+#     └─ ollama.exe  监听 0.0.0.0:11434   ← 需设置 OLLAMA_HOST
+#          ▲
+#          │ http://host.docker.internal:11434
+#   Docker Desktop (WSL2)
+#     ├─ api:8000  ──http──▶  mcp-server:8001
+#
+# 好处：不拉 ollama 镜像（省 1.5~2 GB）、模型零拷贝、CPU 推理不经过虚拟化层。
+# 代价：启动前必须保证宿主机 Ollama 在跑（见 README「前置条件」）。
+# ============================================================
+
+services:
+  # 1) MCP 工具服务：只被 api 通过容器网络访问，端口仅绑定宿主机回环
+  mcp-server:
+    build:
+      context: .
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    command: ["uvicorn", "mcp_server:mcp_app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      # engines：Bandit + Ruff；regex：退回内置正则（出问题时的回滚开关）
+      SCANNER: ${SCANNER:-engines}
+      SCAN_TIMEOUT: ${SCAN_TIMEOUT:-20}
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # 2) FastAPI 主服务：通过 host.docker.internal 回连宿主机的 Ollama
+  api:
+    build:
+      context: .
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5-coder:7b}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
+      MCP_LINT_URL: http://mcp-server:8001/tools/lint
+      # 纯 CPU 推理慢，给足超时
+      LLM_TIMEOUT: ${LLM_TIMEOUT:-900}
+      SSE_PING_INTERVAL: "15"
+      # 有界任务队列：并发执行数 / 等待队列上限 / 429 重试提示（秒） / 已完成任务保留时间
+      MAX_ACTIVE_REVIEWS: ${MAX_ACTIVE_REVIEWS:-1}
+      MAX_QUEUE_SIZE: ${MAX_QUEUE_SIZE:-10}
+      RETRY_AFTER_SECONDS: ${RETRY_AFTER_SECONDS:-5}
+      JOB_TTL_SECONDS: ${JOB_TTL_SECONDS:-600}
+      EVENT_HISTORY_SIZE: ${EVENT_HISTORY_SIZE:-200}
+    # Docker Desktop 自带 host.docker.internal；显式声明是为了将来迁到 Linux 也能用
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mcp-server:
+        condition: service_healthy
+    healthcheck:
+      test:
+        ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+  # 3) 前端：nginx 托管静态文件，并反向代理 /api 与 /healthz 到 api
+  web:
+    build:
+      context: ./frontend
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
