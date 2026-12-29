@@ -13,3 +13,9 @@ httpx==0.27.2
 bandit==1.7.10
 ruff==0.7.4
 radon==6.0.1
+
+# 真正的 MCP 协议服务：官方 Python SDK + Streamable HTTP
+mcp==1.12.0
+# FastAPI 0.115 要求 Starlette<0.39；固定 sse-starlette 避免解析到不兼容的新版本
+sse-starlette==2.1.3
+starlette==0.38.6

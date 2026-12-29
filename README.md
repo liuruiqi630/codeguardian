@@ -1,6 +1,6 @@
 # CodeGuardian
 
-**本地私有化的 AI 代码审查平台**：MCP 静态工具产出确定性事实 → LangGraph 安全/质量双 Agent 并行分析 → 四段式报告 → SSE 流式返回。
+**本地私有化的 AI 代码审查平台**：真正的 MCP 工具服务（官方 Python SDK + Streamable HTTP）产出确定性事实 → LangGraph 安全/质量双 Agent 并行分析 → 四段式报告 → SSE 流式返回。
 
 代码只在本机流转，不调用外部 AI API。项目重点不仅是“让模型解释代码”，还包括**工具事实与模型判断分离、证据校验、有界并发调度和可重连事件流**。
 
@@ -12,6 +12,7 @@
 
 - **本地模型**：通过 Ollama 调用 `qwen2.5-coder:7b`，源码不离开本机。
 - **工具定位**：Bandit + Ruff 提供规则、行号、级别；AST + Radon 提供函数结构与圈复杂度。
+- **真正的 MCP 协议**：`mcp-server` 使用官方 `mcp` Python SDK 的 `FastMCP` 暴露 `lint_code` 工具；`api` 通过 MCP 客户端执行 `initialize → tools/list → tools/call`，而不是自定义 REST 调用。
 - **双 Agent 并行审查**：`security` 与 `quality` 两个 LangGraph 节点并行执行，只看各自需要的证据包。
 - **可校验的输出**：模型被要求输出 JSON；引用、行号、证据片段由程序二次校验，不合格条目丢弃并计入运行统计。
 - **任务化 SSE**：先创建 `job_id` 再订阅事件；事件带 `seq`，SSE 帧带 `id`，断线后用 `Last-Event-ID` 只补发缺失事件。
@@ -43,6 +44,9 @@
 │   │    └── LangGraph：事实获取 → 并行双 Agent → 汇总        │   │
 │   │              │                                         │   │
 │   │  mcp-server (:8001)                                    │   │
+│   │    ├── MCP /mcp（官方 Python SDK，Streamable HTTP）    │   │
+│   │    │     └── tool: lint_code                             │   │
+│   │    ├── REST /tools/lint（兼容/调试）                    │   │
 │   │    └── Bandit + Ruff + AST + Radon                     │   │
 │   └────────────────────────────────────────────────────────┘   │
 │                                                                │
@@ -50,7 +54,7 @@
 └────────────────────────────────────────────────────────────────┘
 ```
 
-- `api` 通过容器内网络调用 `mcp-server`。
+- `api` 通过官方 MCP 客户端（Streamable HTTP + JSON-RPC 2.0）调用 `mcp-server:8001/mcp` 的 `lint_code` 工具。
 - `api` 通过 `host.docker.internal:11434` 调用宿主机 Ollama。
 - `web` 将 React 与 API 放在同一个源下，生产模式无需 CORS。
 
@@ -63,6 +67,7 @@
 | 前端 | React 18、TypeScript、Vite、Tailwind CSS、react-markdown、Shiki |
 | API | FastAPI、Uvicorn、Pydantic、httpx |
 | 任务编排 | LangGraph、LangChain Ollama |
+| MCP | 官方 `mcp` Python SDK 1.12.0、JSON-RPC 2.0、Streamable HTTP |
 | 静态分析 | Bandit、Ruff、标准库 `ast`、Radon |
 | 模型 | Ollama / `qwen2.5-coder:7b`（可配置） |
 | 部署 | Docker Compose、nginx、多阶段前端镜像 |
@@ -76,7 +81,7 @@ CodeGuardian/
 ├── main.py                    # FastAPI 路由、任务接入、SSE 输出、健康检查
 ├── jobs.py                    # JobManager：有界队列、信号量、任务事件、取消、TTL
 ├── agents.py                  # LangGraph：证据包、双 Agent、输出校验、报告汇总
-├── mcp_server.py              # MCP 工具服务：Bandit / Ruff / AST / Radon / 正则兜底
+├── mcp_server.py              # 真 MCP 服务（FastMCP / lint_code）+ 兼容 REST
 ├── smoke_test.py              # 端到端冒烟测试（含并发队列与事件序号断言）
 ├── start.ps1                  # 一键启动脚本：Docker / Ollama / 配置 / 健康检查 / 浏览器
 ├── start.cmd                  # start.ps1 的双击入口（绕过 PowerShell 执行策略）
@@ -213,6 +218,7 @@ curl.exe -s http://127.0.0.1:8080/healthz
 | `LLM_TIMEOUT` | `900` | 单次模型调用超时（秒） |
 | `SCANNER` | `engines` | `engines`：Bandit + Ruff；`regex`：内置正则兜底 |
 | `SCAN_TIMEOUT` | `20` | 单个扫描工具超时（秒） |
+| `MCP_TIMEOUT` | `30` | `api` 的 MCP 客户端请求超时（秒） |
 | `PIP_INDEX_URL` | 官方源 | 容器构建时 pip 索引源 |
 | `NPM_REGISTRY` | `https://registry.npmmirror.com` | 前端构建 npm 源 |
 | `MAX_ACTIVE_REVIEWS` | `1` | 同时执行的审查数（执行槽数量） |
@@ -328,6 +334,83 @@ GET /healthz
 
 ---
 
+## MCP 服务（真正的 Model Context Protocol）
+
+`mcp_server.py` 现在使用官方 Python SDK `mcp==1.12.0` 的 `FastMCP`，对外提供真正的 MCP 协议服务，而不仅是同名 HTTP 接口。
+
+### 协议与端点
+
+| 项 | 值 |
+|---|---|
+| 协议 | Model Context Protocol（JSON-RPC 2.0） |
+| 传输 | Streamable HTTP |
+| 容器内端点 | `http://mcp-server:8001/mcp` |
+| 宿主机调试端点 | `http://127.0.0.1:8001/mcp` |
+| 当前 SDK 协商的协议版本 | `2025-06-18` |
+| MCP 工具名 | `lint_code` |
+| 输入参数 | `{"code": "Python 源码字符串"}` |
+| 输出 | `lint_issues`、`summary`、`tools_status`、`structure` |
+
+MCP 工具返回的结果放在 `CallToolResult.structuredContent` 中，同时附带 TextContent 形式的 JSON。
+
+### MCP 客户端流程
+
+[agents.py](agents.py) 的 `fetch_mcp_facts` 节点通过官方 MCP 客户端调用工具：
+
+```python
+async with streamablehttp_client(MCP_SERVER_URL) as (read_stream, write_stream, _):
+    async with ClientSession(read_stream, write_stream) as session:
+        await session.initialize()          # MCP 握手
+        tools = await session.list_tools()  # tools/list：确认 lint_code 存在
+        result = await session.call_tool("lint_code", {"code": code})
+        data = result.structuredContent     # 结构化结果
+```
+
+实际调用顺序：
+
+```text
+api 容器
+  → streamablehttp_client("http://mcp-server:8001/mcp")
+  → initialize（JSON-RPC 2.0 能力协商）
+  → tools/list（发现 lint_code 工具的 inputSchema）
+  → tools/call（name=lint_code, arguments={code}）
+  → mcp-server：Bandit + Ruff + AST + Radon
+  → structuredContent
+```
+
+`MCP_SERVER_URL` 由 `docker-compose.yml` 注入，默认值是 `http://mcp-server:8001/mcp`；`MCP_TIMEOUT` 默认 30 秒。`api` 与 `mcp-server` 仍可通过普通网络调用，但 LangGraph 节点不再走旧的 `POST /tools/lint`。
+
+### 兼容 REST 入口
+
+`mcp_server.py` 中仍保留：
+
+- `POST /tools/lint`：与 MCP `lint_code` 共用 `_lint_code_impl()`，用于旧脚本、冒烟测试和 `evaluation/run_eval.py`；
+- `GET /health`：Docker Compose 健康检查。
+
+这两个是兼容/调试入口，不是 MCP 协议的替代品。
+
+### 用 MCP 客户端验证
+
+```python
+import asyncio
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+async def main():
+    async with streamablehttp_client("http://127.0.0.1:8001/mcp") as (read, write, _):
+        async with ClientSession(read, write) as session:
+            init = await session.initialize()
+            tools = await session.list_tools()
+            result = await session.call_tool("lint_code", {"code": "def f(x):\n    return x\n"})
+            print(init.serverInfo.name, [t.name for t in tools.tools], result.structuredContent)
+
+asyncio.run(main())
+```
+
+`mcp_server` 的 `FastMCP` 以 `json_response=True` 返回 JSON-RPC 响应；MCP 会话管理器在 FastAPI 的 `lifespan` 中启动，挂载的子应用路径是 `/mcp`。
+
+---
+
 ## 任务事件协议
 
 新任务接口的 SSE 帧格式：
@@ -406,7 +489,7 @@ JobManager
 START
   │
 fetch_mcp_facts
-  │  调用 MCP /tools/lint：
+  │  通过真正的 MCP 协议调用工具 lint_code（/mcp，Streamable HTTP）
   │  Bandit + Ruff + AST/Radon
   │  生成安全证据包 + 结构指标
   │
@@ -432,7 +515,7 @@ fetch_mcp_facts
 - **安全 Agent**：只接收安全命中项周围 ±5 行上下文包，不接收完整源码；相邻窗口会合并；命中行用 `>` 标出。
 - **质量 Agent**：只接收 diff、函数签名、复杂度指标与质量类工具命中，不接收函数体。
 - 上下文按 token 预算自适应收缩，不会静默截断。
-- 模型不直接调用工具：MCP 与 Ollama 的调用顺序由 Python/LangGraph 控制。
+- 模型不直接调用工具：MCP 客户端（initialize / tools/list / tools/call）与 Ollama 的调用时序由 Python/LangGraph 控制。
 
 ### 输出校验
 
@@ -461,10 +544,11 @@ docker compose run --rm --no-deps -v "${PWD}:/app" api python evaluation/run_eva
 
 当前验证结果：
 
-- 端到端冒烟测试全部通过，包含 **10 项有界队列/事件断言**：
+- 端到端冒烟测试全部通过，包含 **10 项有界队列/事件断言** 和 **MCP 协议断言**：
   - FIFO 队列位置、队列满 `QueueFullError`、取消排队、取消后队列前移；
   - 执行槽并发上限、任务完成、队列清空；
-  - 事件序号连续递增、发布广播给订阅者、队列位置更新推送。
+  - 事件序号连续递增、发布广播给订阅者、队列位置更新推送；
+  - 真实 MCP 客户端完成 `initialize`、`tools/list` 发现 `lint_code`、`tools/call` 返回结构化扫描结果并命中 B608。
 - 工具层召回率：**20 / 20 = 100%**。
 - 真实 API 验证过：
   - 第 12 个并发任务返回 `429 + Retry-After: 5`；

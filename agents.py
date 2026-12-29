@@ -16,14 +16,16 @@ import os
 import re
 from typing import Any, TypedDict
 
-import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from langgraph.graph import END, START, StateGraph
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
-MCP_LINT_URL = os.getenv("MCP_LINT_URL", "http://localhost:8001/tools/lint")
+# 真正的 MCP 协议端点（Streamable HTTP）：不是旧的 REST /tools/lint。
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://localhost:8001/mcp")
 MCP_TIMEOUT = float(os.getenv("MCP_TIMEOUT", "30"))
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "900"))
 NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
@@ -447,12 +449,61 @@ def _stats(confirmed: list[dict[str, Any]], extras: list[dict[str, Any]], droppe
 # --------------------------------------------------------------------------
 # 节点 1：取事实 + 构造证据包（不含全量代码送给模型）
 # --------------------------------------------------------------------------
+async def _call_mcp_lint(code: str) -> dict[str, Any]:
+    """通过真正的 MCP 协议（Streamable HTTP + JSON-RPC）调用 lint_code。
+
+    每次审查执行完整的 MCP 客户端流程：
+    initialize -> tools/list -> tools/call。
+    """
+    async with streamablehttp_client(
+        MCP_SERVER_URL,
+        timeout=MCP_TIMEOUT,
+        sse_read_timeout=max(MCP_TIMEOUT, 60.0),
+    ) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools_result = await session.list_tools()
+            tool_names = {tool.name for tool in tools_result.tools}
+            if "lint_code" not in tool_names:
+                raise RuntimeError(
+                    f"MCP 服务未提供 lint_code 工具，当前工具: {sorted(tool_names)}"
+                )
+
+            result = await session.call_tool("lint_code", {"code": code})
+            if getattr(result, "isError", False):
+                error_text = "; ".join(
+                    getattr(item, "text", "")
+                    for item in (getattr(result, "content", None) or [])
+                    if getattr(item, "type", None) == "text"
+                )
+                raise RuntimeError(f"MCP lint_code 调用失败: {error_text or '未知错误'}")
+
+            structured = getattr(result, "structuredContent", None)
+            if isinstance(structured, dict):
+                if "lint_issues" in structured or "structure" in structured:
+                    return structured
+                # 某些 SDK 版本会把 RootModel[dict] 包在 result 字段里。
+                nested = structured.get("result")
+                if isinstance(nested, dict) and (
+                    "lint_issues" in nested or "structure" in nested
+                ):
+                    return nested
+
+            # 兼容只返回 TextContent(JSON) 的服务端实现。
+            for item in getattr(result, "content", None) or []:
+                if getattr(item, "type", None) == "text":
+                    try:
+                        parsed = json.loads(item.text)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(parsed, dict):
+                        return parsed
+            raise RuntimeError("MCP lint_code 返回值不是 JSON 对象")
+
+
 async def fetch_mcp_facts(state: AgentState) -> dict[str, Any]:
     try:
-        async with httpx.AsyncClient(timeout=MCP_TIMEOUT) as client:
-            resp = await client.post(MCP_LINT_URL, json={"code": state.get("code", "")})
-            resp.raise_for_status()
-            data = resp.json()
+        data = await _call_mcp_lint(state.get("code", ""))
     except Exception as exc:  # noqa: BLE001
         return {
             "lint_issues": f"⚠️ MCP 调用失败（{type(exc).__name__}: {exc}），本次无工具事实。",

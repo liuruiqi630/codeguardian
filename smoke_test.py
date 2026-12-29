@@ -1,7 +1,7 @@
 """端到端冒烟测试（v2：真实引擎 + 证据校验）。
 
 覆盖：
-1. MCP 层：Bandit / Ruff 是否接管定位，工具状态是否上报；
+1. MCP 层：Bandit / Ruff 是否接管定位，工具状态是否上报；真实 MCP 协议（initialize / tools/list / tools/call）；
 2. 正则兜底：引擎不可用时仍能出结果；
 3. 校验器：ref 容错、行号越界、证据不匹配是否被正确丢弃；
 4. SSE：事件序列与报告四段式结构；
@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 from fastapi.testclient import TestClient
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 
 from agents import _validate
 from jobs import JobManager, QueueFullError
@@ -98,6 +101,60 @@ check(
     nested_structure.get("functions", [{}])[0].get("args") == ["a", "*args", "**kwargs"],
     str(nested_structure.get("functions", [{}])[0].get("args")),
 )
+
+print("\n== 1b. 真正 MCP 协议（initialize / tools/list / tools/call） ==")
+
+
+async def _mcp_protocol_case() -> dict:
+    url = os.getenv("MCP_SERVER_URL", "http://localhost:8001/mcp")
+    async with streamablehttp_client(url, timeout=30, sse_read_timeout=60) as (
+        read_stream,
+        write_stream,
+        _,
+    ):
+        async with ClientSession(read_stream, write_stream) as session:
+            init_result = await session.initialize()
+            tools_result = await session.list_tools()
+            tool_names = [tool.name for tool in tools_result.tools]
+            lint_tool = next((t for t in tools_result.tools if t.name == "lint_code"), None)
+            result = await session.call_tool("lint_code", {"code": SAMPLE})
+
+            payload = result.structuredContent
+            if not isinstance(payload, dict):
+                payload = None
+                for item in result.content:
+                    if getattr(item, "type", None) == "text":
+                        try:
+                            parsed = json.loads(item.text)
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                            break
+
+            return {
+                "server_name": getattr(getattr(init_result, "serverInfo", None), "name", ""),
+                "protocol": getattr(init_result, "protocolVersion", ""),
+                "tools": tool_names,
+                "required": getattr(lint_tool, "inputSchema", {}).get("required", []),
+                "is_error": bool(getattr(result, "isError", False)),
+                "payload": payload,
+            }
+
+
+mcp_proto = asyncio.run(_mcp_protocol_case())
+check("MCP initialize 返回 serverInfo", bool(mcp_proto["server_name"]), str(mcp_proto["server_name"]))
+check("MCP initialize 协商 protocolVersion", bool(mcp_proto["protocol"]), str(mcp_proto["protocol"]))
+check("MCP tools/list 包含 lint_code", "lint_code" in mcp_proto["tools"], str(mcp_proto["tools"]))
+check("MCP lint_code inputSchema 需要 code", "code" in mcp_proto["required"], str(mcp_proto["required"]))
+proto_payload = mcp_proto["payload"] if isinstance(mcp_proto["payload"], dict) else {}
+proto_rules = {item.get("rule") for item in proto_payload.get("lint_issues", [])}
+check(
+    "MCP tools/call 返回结构化扫描结果",
+    not mcp_proto["is_error"] and bool(proto_payload.get("structure", {}).get("functions")),
+    str(list(proto_payload)[:5]),
+)
+check("MCP tools/call 命中 B608", "B608" in proto_rules, str(sorted(proto_rules)))
 
 print("\n== 2. 正则兜底 ==")
 fallback_rules = {item["rule"] for item in _scan_regex(SAMPLE)}

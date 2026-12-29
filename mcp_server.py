@@ -1,34 +1,47 @@
 """CodeGuardian MCP 工具服务。
 
-职责：调用真实静态分析引擎（Bandit / Ruff），并用标准库 AST + Radon
-产出函数结构与复杂度等确定性事实，供上层智能体引用。
+同时提供：
+1. 真正的 MCP 协议端点：POST/GET /mcp（Streamable HTTP，官方 mcp Python SDK）；
+   MCP 工具 lint_code：Bandit + Ruff + 标准库 AST + Radon；
+2. 兼容的 REST 入口：POST /tools/lint、GET /health（调试/旧客户端）。
+
 设计要点：
 1. 定位权归工具 —— 行号、规则、严重级别全部来自引擎，模型不参与；
 2. 失败降级 —— 任一引擎不可用时记录状态，两个都挂才回退到内置正则；
 3. 接口稳定 —— 始终返回 {"lint_issues": [...], "summary": {...},
    "tools_status": {...}, "structure": {...}}。
 """
-from __future__ import annotations
-
 import ast
+import asyncio
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
-
-mcp_app = FastAPI(title="CodeGuardian MCP Server", version="2.0.0")
 
 SCANNER = os.getenv("SCANNER", "engines").lower()   # engines | regex
 SCAN_TIMEOUT = float(os.getenv("SCAN_TIMEOUT", "20"))
 
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Info": 4}
+
+# 官方 MCP Python SDK 的 FastMCP 服务实例。
+# json_response=True：Streamable HTTP 使用 application/json 返回 JSON-RPC 响应，便于调试。
+mcp = FastMCP(
+    "CodeGuardian",
+    instructions=(
+        "CodeGuardian 本地代码审查工具服务。"
+        "调用 lint_code 获取 Bandit/Ruff 告警、AST 函数结构与 Radon 圈复杂度。"
+    ),
+    json_response=True,
+)
 
 
 class CodeInput(BaseModel):
@@ -324,10 +337,9 @@ def _analyze_code(code: str) -> tuple[dict[str, Any], dict[str, str]]:
     return result, status
 
 
-@mcp_app.post("/tools/lint")
-def run_linter(data: CodeInput) -> dict[str, Any]:
-    """静态扫描 + 结构分析。工具状态与结果分开返回，便于区分「没问题」与「没跑成」。"""
-    normalized = data.code.lstrip("\ufeff")
+def _lint_code_impl(code: str) -> dict[str, Any]:
+    """静态扫描 + 结构分析的实现；REST 与 MCP 工具共用。"""
+    normalized = code.lstrip("\ufeff")
     structure, structure_status = _analyze_code(normalized)
 
     if SCANNER == "regex":
@@ -369,6 +381,48 @@ def run_linter(data: CodeInput) -> dict[str, Any]:
     }
 
 
+@mcp.tool()
+async def lint_code(code: str) -> dict[str, Any]:
+    """对 Python 源码运行 Bandit、Ruff、AST 和 Radon，返回安全/质量命中和函数结构指标。"""
+    # 同步子进程放到线程里执行，避免阻塞 MCP 服务的事件循环。
+    return await asyncio.to_thread(_lint_code_impl, code)
+
+
+# 必须先调用 streamable_http_app() 创建 session_manager，FastAPI lifespan 才能启动它。
+mcp_http_app = mcp.streamable_http_app()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 把 MCP 的 Streamable HTTP 会话管理器挂到宿主 FastAPI 的生命周期中。
+    # 注意：Mount 的子应用自己的 lifespan 不会自动执行。
+    async with mcp.session_manager.run():
+        yield
+
+
+mcp_app = FastAPI(
+    title="CodeGuardian MCP Server",
+    version="2.1.0",
+    lifespan=lifespan,
+)
+
+
+@mcp_app.post("/tools/lint")
+def run_linter(data: CodeInput) -> dict[str, Any]:
+    """兼容 REST 入口：与 MCP 工具 lint_code 共用同一实现。"""
+    return _lint_code_impl(data.code)
+
+
 @mcp_app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "service": "mcp-server", "scanner": SCANNER}
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "mcp-server",
+        "scanner": SCANNER,
+        "mcp_endpoint": "/mcp",
+        "protocol": "streamable-http",
+    }
+
+
+# 放在所有普通 HTTP 路由之后。挂载的 MCP 子应用内部路由为 /mcp。
+mcp_app.mount("/", mcp_http_app)
