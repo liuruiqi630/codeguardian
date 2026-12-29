@@ -6,6 +6,8 @@
 
 仓库：<https://github.com/liuruiqi630/codeguardian>
 
+> **最近更新**：MCP 工具层已升级为真正的 Model Context Protocol（官方 `mcp` Python SDK 1.12.0 / Streamable HTTP / JSON-RPC 2.0）；新增 `start.cmd` 一键启动脚本。
+
 ---
 
 ## 项目亮点
@@ -544,11 +546,16 @@ docker compose run --rm --no-deps -v "${PWD}:/app" api python evaluation/run_eva
 
 当前验证结果：
 
-- 端到端冒烟测试全部通过，包含 **10 项有界队列/事件断言** 和 **MCP 协议断言**：
+- 端到端冒烟测试全部通过，包含 **10 项有界队列/事件断言** 和 **6 项真正 MCP 协议断言**：
   - FIFO 队列位置、队列满 `QueueFullError`、取消排队、取消后队列前移；
   - 执行槽并发上限、任务完成、队列清空；
   - 事件序号连续递增、发布广播给订阅者、队列位置更新推送；
   - 真实 MCP 客户端完成 `initialize`、`tools/list` 发现 `lint_code`、`tools/call` 返回结构化扫描结果并命中 B608。
+- MCP 协议实测：
+  - `serverInfo.name = CodeGuardian`；
+  - 协商 `protocolVersion = 2025-06-18`；
+  - `tools/list` 返回 `lint_code`，输入 schema 必填 `code`；
+  - `tools/call` 返回 `structuredContent`，键为 `lint_issues`、`summary`、`tools_status`、`structure`。
 - 工具层召回率：**20 / 20 = 100%**。
 - 真实 API 验证过：
   - 第 12 个并发任务返回 `429 + Retry-After: 5`；
@@ -591,6 +598,7 @@ docker compose up -d --build web
 | 任务历史 | 前端只保留最近 10 条在 localStorage，服务端 TTL 默认 600 秒 |
 | 模型并发 | 单机 7B 模型是主要瓶颈；默认只开 1 个执行槽 |
 | 鉴权 / 多租户 | 未实现；端口只绑定 `127.0.0.1`，不要直接暴露到公网 |
+| MCP 服务权限 | `mcp-server:8001/mcp` 仅用于内部容器调用，无鉴权；不要直接暴露到公网 |
 | 质量审查深度 | 无 diff 时只能基于结构指标做“体检”，不能替代完整代码评审 |
 | 证据校验 | 只能校验证据“存在”，不能保证模型结论一定正确；需人工复核 |
 
@@ -604,6 +612,16 @@ docker compose up -d --build web
 - `.env`、`node_modules/`、`frontend/dist/`、`__pycache__/` 已在 `.gitignore` 中排除。
 - 三个服务端口默认只发布到 `127.0.0.1`；如需局域网访问，请自行增加鉴权、TLS 与限流。
 - 若为了让容器访问 Ollama 而将 `OLLAMA_HOST` 设为 `0.0.0.0:11434`，请确保 Windows 防火墙只允许本机/Docker 相关网段访问 11434。
+
+---
+
+## 更新记录
+
+- **真正 MCP 协议**：`mcp_server` 改用官方 `mcp` Python SDK（Streamable HTTP / JSON-RPC 2.0），提供 `lint_code` MCP 工具；`agents.py` 通过 MCP 客户端完成 `initialize → tools/list → tools/call`；旧 REST `/tools/lint` 保留为兼容/调试入口。
+- **一键启动**：新增 `start.ps1` 与 `start.cmd`，自动检查 Docker / Ollama、准备 `.env`、构建服务、等待健康检查并打开页面。
+- **并发治理（P1 / P2 / P3）**：有界 FIFO 队列 + 执行信号量 + `429 + Retry-After`；事件 `seq`、环形历史与 `Last-Event-ID` 重连；前端任务化、排队位置、取消和断线重连提示。
+- **任务化 SSE**：任务状态查询、队列位置推送、多订阅者与断开不取消任务（新接口）。
+- **证据可信度**：MCP 工具事实与模型解释分层；四段式报告、输出校验与覆盖率约束。
 
 ---
 
