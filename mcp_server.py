@@ -1,9 +1,9 @@
 """CodeGuardian MCP 工具服务。
 
-同时提供：
+提供：
 1. 真正的 MCP 协议端点：POST/GET /mcp（Streamable HTTP，官方 mcp Python SDK）；
    MCP 工具 lint_code：Bandit + Ruff + 标准库 AST + Radon；
-2. 兼容的 REST 入口：POST /tools/lint、GET /health（调试/旧客户端）。
+2. GET /health：容器健康检查。
 
 设计要点：
 1. 定位权归工具 —— 行号、规则、严重级别全部来自引擎，模型不参与；
@@ -25,7 +25,6 @@ from typing import Any
 
 from fastapi import FastAPI
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, Field
 
 SCANNER = os.getenv("SCANNER", "engines").lower()   # engines | regex
 SCAN_TIMEOUT = float(os.getenv("SCAN_TIMEOUT", "20"))
@@ -42,10 +41,6 @@ mcp = FastMCP(
     ),
     json_response=True,
 )
-
-
-class CodeInput(BaseModel):
-    code: str = Field(..., max_length=200_000)
 
 
 # --------------------------------------------------------------------------
@@ -405,12 +400,6 @@ mcp_app = FastAPI(
     version="2.1.0",
     lifespan=lifespan,
 )
-
-
-@mcp_app.post("/tools/lint")
-def run_linter(data: CodeInput) -> dict[str, Any]:
-    """兼容 REST 入口：与 MCP 工具 lint_code 共用同一实现。"""
-    return _lint_code_impl(data.code)
 
 
 @mcp_app.get("/health")

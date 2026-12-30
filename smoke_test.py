@@ -4,8 +4,8 @@
 1. MCP 层：Bandit / Ruff 是否接管定位，工具状态是否上报；真实 MCP 协议（initialize / tools/list / tools/call）；
 2. 正则兜底：引擎不可用时仍能出结果；
 3. 校验器：ref 容错、行号越界、证据不匹配是否被正确丢弃；
-4. SSE：事件序列与报告四段式结构；
-5. 输入校验。
+4. 任务化 API：创建 job、SSE 事件序号与报告四段式结构；
+5. 输入校验与旧接口清理（旧路由返回 404）。
 
 用法（容器内，无需本地 Python 环境）：
     docker compose run --rm --no-deps -v "${PWD}:/app" api python smoke_test.py
@@ -22,7 +22,7 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from agents import _validate
 from jobs import JobManager, QueueFullError
-from mcp_server import _scan_regex, mcp_app
+from mcp_server import _scan_regex
 
 SAMPLE = '''import subprocess
 
@@ -43,9 +43,77 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         failures.append(name)
 
 
-print("== 1. 静态引擎 ==")
-mcp = TestClient(mcp_app)
-body = mcp.post("/tools/lint", json={"code": SAMPLE}).json()
+MCP_URL = os.getenv("MCP_SERVER_URL", "http://localhost:8001/mcp")
+
+
+def _extract_payload(result) -> dict:
+    payload = result.structuredContent
+    if isinstance(payload, dict):
+        return payload
+    for item in result.content:
+        if getattr(item, "type", None) == "text":
+            try:
+                parsed = json.loads(item.text)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+    raise RuntimeError("MCP lint_code 返回不是结构化对象")
+
+
+async def _mcp_protocol_case() -> dict:
+    async with streamablehttp_client(MCP_URL, timeout=30, sse_read_timeout=60) as (
+        read_stream,
+        write_stream,
+        _,
+    ):
+        async with ClientSession(read_stream, write_stream) as session:
+            init_result = await session.initialize()
+            tools_result = await session.list_tools()
+            tool_names = [tool.name for tool in tools_result.tools]
+            lint_tool = next((t for t in tools_result.tools if t.name == "lint_code"), None)
+            result = await session.call_tool("lint_code", {"code": SAMPLE})
+            return {
+                "server_name": getattr(getattr(init_result, "serverInfo", None), "name", ""),
+                "protocol": getattr(init_result, "protocolVersion", ""),
+                "tools": tool_names,
+                "required": getattr(lint_tool, "inputSchema", {}).get("required", []),
+                "is_error": bool(getattr(result, "isError", False)),
+                "payload": _extract_payload(result),
+            }
+
+
+async def _mcp_lint(code: str) -> dict:
+    async with streamablehttp_client(MCP_URL, timeout=30, sse_read_timeout=60) as (
+        read_stream,
+        write_stream,
+        _,
+    ):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            result = await session.call_tool("lint_code", {"code": code})
+            if getattr(result, "isError", False):
+                raise RuntimeError("MCP lint_code 调用失败")
+            return _extract_payload(result)
+
+
+print("== 1. 真正 MCP 协议（initialize / tools/list / tools/call） ==")
+mcp_proto = asyncio.run(_mcp_protocol_case())
+check("MCP initialize 返回 serverInfo", bool(mcp_proto["server_name"]), str(mcp_proto["server_name"]))
+check("MCP initialize 协商 protocolVersion", bool(mcp_proto["protocol"]), str(mcp_proto["protocol"]))
+check("MCP tools/list 包含 lint_code", "lint_code" in mcp_proto["tools"], str(mcp_proto["tools"]))
+check("MCP lint_code inputSchema 需要 code", "code" in mcp_proto["required"], str(mcp_proto["required"]))
+proto_payload = mcp_proto["payload"] if isinstance(mcp_proto["payload"], dict) else {}
+proto_rules = {item.get("rule") for item in proto_payload.get("lint_issues", [])}
+check(
+    "MCP tools/call 返回结构化扫描结果",
+    not mcp_proto["is_error"] and bool(proto_payload.get("structure", {}).get("functions")),
+    str(list(proto_payload)[:5]),
+)
+check("MCP tools/call 命中 B608", "B608" in proto_rules, str(sorted(proto_rules)))
+
+print("\n== 1b. 静态引擎与结构（通过 MCP lint_code） ==")
+body = proto_payload
 status = body.get("tools_status", {})
 check("bandit 正常", status.get("bandit") == "ok", json.dumps(status, ensure_ascii=False))
 check("ruff 正常", status.get("ruff") == "ok", json.dumps(status, ensure_ascii=False))
@@ -80,7 +148,7 @@ class B:
                 return 1
         return 0
 """
-dup_structure = mcp.post("/tools/lint", json={"code": dup_code}).json().get("structure", {})
+dup_structure = asyncio.run(_mcp_lint(dup_code)).get("structure", {})
 dup_complexities = sorted(
     f.get("complexity") for f in dup_structure.get("functions", []) if f.get("name") == "f"
 )
@@ -93,7 +161,7 @@ nested_code = """def outer(a, *args, **kwargs):
         return 0
     return inner
 """
-nested_structure = mcp.post("/tools/lint", json={"code": nested_code}).json().get("structure", {})
+nested_structure = asyncio.run(_mcp_lint(nested_code)).get("structure", {})
 nested_names = [f.get("name") for f in nested_structure.get("functions", [])]
 check("只收集顶层函数（跳过嵌套）", nested_names == ["outer"], str(nested_names))
 check(
@@ -101,60 +169,6 @@ check(
     nested_structure.get("functions", [{}])[0].get("args") == ["a", "*args", "**kwargs"],
     str(nested_structure.get("functions", [{}])[0].get("args")),
 )
-
-print("\n== 1b. 真正 MCP 协议（initialize / tools/list / tools/call） ==")
-
-
-async def _mcp_protocol_case() -> dict:
-    url = os.getenv("MCP_SERVER_URL", "http://localhost:8001/mcp")
-    async with streamablehttp_client(url, timeout=30, sse_read_timeout=60) as (
-        read_stream,
-        write_stream,
-        _,
-    ):
-        async with ClientSession(read_stream, write_stream) as session:
-            init_result = await session.initialize()
-            tools_result = await session.list_tools()
-            tool_names = [tool.name for tool in tools_result.tools]
-            lint_tool = next((t for t in tools_result.tools if t.name == "lint_code"), None)
-            result = await session.call_tool("lint_code", {"code": SAMPLE})
-
-            payload = result.structuredContent
-            if not isinstance(payload, dict):
-                payload = None
-                for item in result.content:
-                    if getattr(item, "type", None) == "text":
-                        try:
-                            parsed = json.loads(item.text)
-                        except (TypeError, ValueError):
-                            continue
-                        if isinstance(parsed, dict):
-                            payload = parsed
-                            break
-
-            return {
-                "server_name": getattr(getattr(init_result, "serverInfo", None), "name", ""),
-                "protocol": getattr(init_result, "protocolVersion", ""),
-                "tools": tool_names,
-                "required": getattr(lint_tool, "inputSchema", {}).get("required", []),
-                "is_error": bool(getattr(result, "isError", False)),
-                "payload": payload,
-            }
-
-
-mcp_proto = asyncio.run(_mcp_protocol_case())
-check("MCP initialize 返回 serverInfo", bool(mcp_proto["server_name"]), str(mcp_proto["server_name"]))
-check("MCP initialize 协商 protocolVersion", bool(mcp_proto["protocol"]), str(mcp_proto["protocol"]))
-check("MCP tools/list 包含 lint_code", "lint_code" in mcp_proto["tools"], str(mcp_proto["tools"]))
-check("MCP lint_code inputSchema 需要 code", "code" in mcp_proto["required"], str(mcp_proto["required"]))
-proto_payload = mcp_proto["payload"] if isinstance(mcp_proto["payload"], dict) else {}
-proto_rules = {item.get("rule") for item in proto_payload.get("lint_issues", [])}
-check(
-    "MCP tools/call 返回结构化扫描结果",
-    not mcp_proto["is_error"] and bool(proto_payload.get("structure", {}).get("functions")),
-    str(list(proto_payload)[:5]),
-)
-check("MCP tools/call 命中 B608", "B608" in proto_rules, str(sorted(proto_rules)))
 
 print("\n== 2. 正则兜底 ==")
 fallback_rules = {item["rule"] for item in _scan_regex(SAMPLE)}
@@ -287,36 +301,64 @@ check(
     str(q["j3_queue_positions"]),
 )
 
-print("\n== 5. SSE 与报告结构 ==")
+print("\n== 5. 任务化 SSE 与报告结构 ==")
 from main import app  # noqa: E402  （导入即构建客户端，不建立连接）
+from mcp_server import mcp_app  # noqa: E402
 
-api = TestClient(app)
-events: list[dict] = []
-with api.stream("POST", "/api/review/stream", json={"code": SAMPLE}) as stream:
-    check("SSE 200", stream.status_code == 200, str(stream.status_code))
-    for line in stream.iter_lines():
-        if line.startswith("data: "):
-            events.append(json.loads(line[6:]))
+with TestClient(app) as api:
+    create_resp = api.post("/api/review/jobs", json={"code": SAMPLE})
+    check("创建任务 202", create_resp.status_code == 202, str(create_resp.status_code))
+    snapshot = create_resp.json()
+    job_id = snapshot.get("job_id", "")
+    check("返回 job_id", bool(job_id), str(snapshot))
 
-types = [e.get("type") for e in events]
-check("包含 started", bool(types) and types[0] == "started")
-check("包含 report", "report" in types)
-check("包含 done", bool(types) and types[-1] == "done")
+    events: list[dict] = []
+    with api.stream("GET", f"/api/review/jobs/{job_id}/events") as stream:
+        check("SSE 200", stream.status_code == 200, str(stream.status_code))
+        for line in stream.iter_lines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
 
-report = next((e["content"] for e in events if e.get("type") == "report"), "")
-for section in ("一、确定性事实", "二、模型解释", "三、模型推测", "四、运行统计"):
-    check(f"报告含「{section}」", section in report)
-check("报告含扫描模式", "扫描模式" in report)
-check("报告含结构指标", "结构指标" in report)
-check("报告含校验统计", "校验丢弃" in report)
+    types = [e.get("type") for e in events]
+    check("包含 queued", bool(types) and types[0] == "queued", str(types[:4]))
+    check("包含 started", "started" in types)
+    check("包含 report", "report" in types)
+    check("包含 done", bool(types) and types[-1] == "done")
+    check(
+        "任务事件序号连续",
+        [e.get("seq") for e in events] == list(range(1, len(events) + 1)),
+        str([e.get("seq") for e in events]),
+    )
 
-print("\n== 6. 输入校验 ==")
-check("空代码被拒绝", api.post("/api/review/stream", json={"code": ""}).status_code == 422)
-check("超长代码被拒绝", api.post("/api/review/stream", json={"code": "x" * 20001}).status_code == 422)
-check(
-    "非法 mode 被拒绝",
-    api.post("/api/review/stream", json={"code": "x=1", "mode": "hack"}).status_code == 422,
-)
+    report = next((e["content"] for e in events if e.get("type") == "report"), "")
+    for section in ("一、确定性事实", "二、模型解释", "三、模型推测", "四、运行统计"):
+        check(f"报告含「{section}」", section in report)
+    check("报告含扫描模式", "扫描模式" in report)
+    check("报告含结构指标", "结构指标" in report)
+    check("报告含校验统计", "校验丢弃" in report)
+
+    print("\n== 6. 输入校验与旧接口清理 ==")
+    check("空代码被拒绝", api.post("/api/review/jobs", json={"code": ""}).status_code == 422)
+    check(
+        "超长代码被拒绝",
+        api.post("/api/review/jobs", json={"code": "x" * 20001}).status_code == 422,
+    )
+    check(
+        "非法 mode 被拒绝",
+        api.post("/api/review/jobs", json={"code": "x=1", "mode": "hack"}).status_code == 422,
+    )
+    check(
+        "旧流式接口已移除",
+        api.post("/api/review/stream", json={"code": SAMPLE}).status_code == 404,
+    )
+    check(
+        "旧非流式接口已移除",
+        api.post("/api/review", json={"code": SAMPLE}).status_code == 404,
+    )
+    check(
+        "MCP 兼容 REST 已移除",
+        TestClient(mcp_app).post("/tools/lint", json={"code": "x=1"}).status_code == 404,
+    )
 
 print("\n" + ("全部通过 ✅" if not failures else f"失败 {len(failures)} 项: {failures}"))
 raise SystemExit(1 if failures else 0)

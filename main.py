@@ -1,4 +1,4 @@
-"""CodeGuardian API 入口：SSE 流式审查 + 有界任务调度 + 健康检查。
+"""CodeGuardian API 入口：任务化审查 + SSE 任务事件 + 有界任务调度 + 健康检查。
 
 任务模型：
 1. 所有审查任务进入全局有界 FIFO 队列；
@@ -12,7 +12,6 @@ import asyncio
 import json
 import os
 import time
-from contextlib import suppress
 from typing import Any
 
 import httpx
@@ -161,7 +160,6 @@ def _stream_job(
     job: Job,
     request: Request,
     *,
-    cancel_on_disconnect: bool,
     last_event_id: int = 0,
 ) -> StreamingResponse:
     after = max(0, last_event_id)
@@ -205,25 +203,10 @@ def _stream_job(
                     break
         finally:
             job.subscribers.discard(subscriber_queue)
-            if cancel_on_disconnect and job.status not in ("done", "error", "cancelled"):
-                # 旧接口保持“断开即取消”的兼容语义；新任务接口断开不取消，状态仍可查询。
-                with suppress(Exception, asyncio.CancelledError):
-                    await asyncio.wait_for(job_manager.cancel(job.id), timeout=1.5)
 
     return StreamingResponse(
         event_generator(), media_type="text/event-stream", headers=_stream_headers()
     )
-
-
-@app.post("/api/review/stream")
-async def review_code_stream(req: ReviewRequest, request: Request) -> StreamingResponse:
-    """兼容旧前端的 SSE 入口；内部仍经过全局有界队列。"""
-    try:
-        job = await job_manager.submit(req.model_dump(), run_review_job, emit_queued=False)
-    except QueueFullError as exc:
-        raise _queue_full_error(exc) from exc
-    return _stream_job(job, request, cancel_on_disconnect=True)
-
 
 @app.post("/api/review/jobs", status_code=202)
 async def create_review_job(req: ReviewRequest) -> dict[str, Any]:
@@ -264,7 +247,7 @@ async def stream_review_job_events(
     elif last_event_id is not None:
         after = max(0, last_event_id)
 
-    return _stream_job(job, request, cancel_on_disconnect=False, last_event_id=after)
+    return _stream_job(job, request, last_event_id=after)
 
 
 @app.delete("/api/review/jobs/{job_id}")
@@ -273,26 +256,6 @@ async def cancel_review_job(job_id: str) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     return job_manager.snapshot(job) or {}
-
-
-@app.post("/api/review")
-async def review_code(req: ReviewRequest) -> dict[str, Any]:
-    """非流式版本：同样走有界队列，等待任务完成后返回报告。"""
-    try:
-        job = await job_manager.submit(req.model_dump(), run_review_job, emit_queued=False)
-    except QueueFullError as exc:
-        raise _queue_full_error(exc) from exc
-    await job.finished.wait()
-    if job.status == "error":
-        raise HTTPException(status_code=500, detail=job.error or "review job failed")
-    if job.status == "cancelled":
-        raise HTTPException(status_code=409, detail="review job cancelled")
-    result = job.result or {}
-    return {
-        "model": OLLAMA_MODEL,
-        "report": result.get("final_report", ""),
-        "job_id": job.id,
-    }
 
 
 def _norm(name: str) -> str:
@@ -324,12 +287,10 @@ async def healthz() -> dict[str, Any]:
 def root() -> dict[str, Any]:
     return {
         "service": "CodeGuardian",
-        "stream": "POST /api/review/stream",
         "create_job": "POST /api/review/jobs",
         "job_status": "GET /api/review/jobs/{job_id}",
         "job_events": "GET /api/review/jobs/{job_id}/events",
         "cancel_job": "DELETE /api/review/jobs/{job_id}",
-        "sync": "POST /api/review",
         "health": "GET /healthz",
         "docs": "/docs",
         "queue": job_manager.stats(),

@@ -6,7 +6,7 @@
 
 仓库：<https://github.com/liuruiqi630/codeguardian>
 
-> **最近更新**：MCP 工具层已升级为真正的 Model Context Protocol（官方 `mcp` Python SDK 1.12.0 / Streamable HTTP / JSON-RPC 2.0）；新增 `start.cmd` 一键启动脚本。
+> **最近更新**：MCP 工具层已升级为真正的 Model Context Protocol（官方 `mcp` Python SDK 1.12.0 / Streamable HTTP / JSON-RPC 2.0）；旧版 `/api/review/stream`、`/api/review` 和 `/tools/lint` 已彻底移除，只保留任务化 API 与 MCP `/mcp`。
 
 ---
 
@@ -48,7 +48,7 @@
 │   │  mcp-server (:8001)                                    │   │
 │   │    ├── MCP /mcp（官方 Python SDK，Streamable HTTP）    │   │
 │   │    │     └── tool: lint_code                             │   │
-│   │    ├── REST /tools/lint（兼容/调试）                    │   │
+│   │    ├── GET /health（容器健康检查）                      │   │
 │   │    └── Bandit + Ruff + AST + Radon                     │   │
 │   └────────────────────────────────────────────────────────┘   │
 │                                                                │
@@ -83,7 +83,7 @@ CodeGuardian/
 ├── main.py                    # FastAPI 路由、任务接入、SSE 输出、健康检查
 ├── jobs.py                    # JobManager：有界队列、信号量、任务事件、取消、TTL
 ├── agents.py                  # LangGraph：证据包、双 Agent、输出校验、报告汇总
-├── mcp_server.py              # 真 MCP 服务（FastMCP / lint_code）+ 兼容 REST
+├── mcp_server.py              # 真 MCP 服务（FastMCP / lint_code / GET /health）
 ├── smoke_test.py              # 端到端冒烟测试（含并发队列与事件序号断言）
 ├── start.ps1                  # 一键启动脚本：Docker / Ollama / 配置 / 健康检查 / 浏览器
 ├── start.cmd                  # start.ps1 的双击入口（绕过 PowerShell 执行策略）
@@ -235,7 +235,7 @@ curl.exe -s http://127.0.0.1:8080/healthz
 
 ## API
 
-### 1. 创建任务（新前端使用）
+### 1. 创建任务
 
 ```http
 POST /api/review/jobs
@@ -317,16 +317,7 @@ DELETE /api/review/jobs/{job_id}
 - 运行中的任务：取消后台 `asyncio.Task`，属于尽力取消；
 - 完成后队列中后面的任务会自动前移，并通过 `queued` 事件收到新的 `queue_position`。
 
-### 5. 兼容旧接口
-
-| 接口 | 说明 |
-|---|---|
-| `POST /api/review/stream` | 旧版 SSE 接口：一次 POST 返回流式事件；内部同样经过队列；**客户端断开即取消任务** |
-| `POST /api/review` | 旧版非流式接口：等待任务完成，返回 `{model, report, job_id}` |
-
-新前端只使用 `/api/review/jobs` 相关接口；旧接口保留用于兼容和脚本调用。
-
-### 6. 健康检查
+### 5. 健康检查
 
 ```http
 GET /healthz
@@ -380,16 +371,7 @@ api 容器
   → structuredContent
 ```
 
-`MCP_SERVER_URL` 由 `docker-compose.yml` 注入，默认值是 `http://mcp-server:8001/mcp`；`MCP_TIMEOUT` 默认 30 秒。`api` 与 `mcp-server` 仍可通过普通网络调用，但 LangGraph 节点不再走旧的 `POST /tools/lint`。
-
-### 兼容 REST 入口
-
-`mcp_server.py` 中仍保留：
-
-- `POST /tools/lint`：与 MCP `lint_code` 共用 `_lint_code_impl()`，用于旧脚本、冒烟测试和 `evaluation/run_eval.py`；
-- `GET /health`：Docker Compose 健康检查。
-
-这两个是兼容/调试入口，不是 MCP 协议的替代品。
+`MCP_SERVER_URL` 由 `docker-compose.yml` 注入，默认值是 `http://mcp-server:8001/mcp`；`MCP_TIMEOUT` 默认 30 秒。`api` 只通过 MCP 协议调用 `mcp-server`；`mcp_server.py` 除 `/mcp` 外仅保留 `GET /health` 供 Docker Compose 健康检查，不再提供旧 REST `/tools/lint`。
 
 ### 用 MCP 客户端验证
 
@@ -463,7 +445,7 @@ JobManager
 - **FIFO 队列**决定排队顺序；
 - **执行槽**决定同时执行几个任务；
 - 默认 `MAX_ACTIVE_REVIEWS=1`、`MAX_QUEUE_SIZE=10`：最多 1 个运行中 + 10 个等待中，第 12 个返回 `429 + Retry-After`；
-- 所有审查入口（新任务接口、旧流式接口、旧非流式接口）共用同一个队列；
+- 唯一的审查入口是 `POST /api/review/jobs`，所有任务共用同一个队列；
 - `JobManager` 不依赖 FastAPI 或 LangGraph，真正的审查逻辑由 `main.py` 以 `runner` 回调传入。
 
 ### P2：事件序号与断线重连
@@ -472,7 +454,7 @@ JobManager
 - SSE 输出 `id: <seq>`；`EventSource` 重连自动携带 `Last-Event-ID`；
 - 后端支持 `Last-Event-ID` 请求头或 `?last_event_id=N`；
 - 事件历史默认保存 200 条；若游标早于缓冲最早事件，返回 `event_history_expired`；
-- 新接口断开连接不取消任务；旧 `/api/review/stream` 保留断开即取消语义。
+- 事件接口断开连接不取消任务，任务继续运行，之后可用 `Last-Event-ID` 重连。
 
 ### P3：前端任务化
 
@@ -534,7 +516,7 @@ fetch_mcp_facts
 
 ## 测试与验证
 
-在项目根目录执行（无需本地 Python 环境）：
+在项目根目录执行（需要先 `docker compose up -d` 启动服务，确保 `mcp-server` healthy）：
 
 ```powershell
 # 端到端冒烟：静态引擎、输出校验、有界队列、事件序号、SSE、输入校验
@@ -550,7 +532,8 @@ docker compose run --rm --no-deps -v "${PWD}:/app" api python evaluation/run_eva
   - FIFO 队列位置、队列满 `QueueFullError`、取消排队、取消后队列前移；
   - 执行槽并发上限、任务完成、队列清空；
   - 事件序号连续递增、发布广播给订阅者、队列位置更新推送；
-  - 真实 MCP 客户端完成 `initialize`、`tools/list` 发现 `lint_code`、`tools/call` 返回结构化扫描结果并命中 B608。
+  - 真实 MCP 客户端完成 `initialize`、`tools/list` 发现 `lint_code`、`tools/call` 返回结构化扫描结果并命中 B608；
+  - 任务化 API 完成创建、SSE 事件、取消等回归，旧 `/api/review/stream`、`/api/review`、`/tools/lint` 均返回 404。
 - MCP 协议实测：
   - `serverInfo.name = CodeGuardian`；
   - 协商 `protocolVersion = 2025-06-18`；
@@ -617,7 +600,8 @@ docker compose up -d --build web
 
 ## 更新记录
 
-- **真正 MCP 协议**：`mcp_server` 改用官方 `mcp` Python SDK（Streamable HTTP / JSON-RPC 2.0），提供 `lint_code` MCP 工具；`agents.py` 通过 MCP 客户端完成 `initialize → tools/list → tools/call`；旧 REST `/tools/lint` 保留为兼容/调试入口。
+- **真正 MCP 协议**：`mcp_server` 改用官方 `mcp` Python SDK（Streamable HTTP / JSON-RPC 2.0），提供 `lint_code` MCP 工具；`agents.py` 通过 MCP 客户端完成 `initialize → tools/list → tools/call`；旧 REST `/tools/lint` 已移除。
+- **彻底清理旧接口**：删除 `/api/review/stream`、`/api/review` 与 `/tools/lint`；冒烟测试、评测和文档全部迁移到任务化 API 与 MCP `/mcp`。
 - **一键启动**：新增 `start.ps1` 与 `start.cmd`，自动检查 Docker / Ollama、准备 `.env`、构建服务、等待健康检查并打开页面。
 - **并发治理（P1 / P2 / P3）**：有界 FIFO 队列 + 执行信号量 + `429 + Retry-After`；事件 `seq`、环形历史与 `Last-Event-ID` 重连；前端任务化、排队位置、取消和断线重连提示。
 - **任务化 SSE**：任务状态查询、队列位置推送、多订阅者与断开不取消任务（新接口）。
