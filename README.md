@@ -97,13 +97,13 @@ CodeGuardian/
 │   ├── vite.config.ts
 │   └── src/
 │       ├── App.tsx            # 页面组合
-│       ├── api/
-│       │   ├── jobs.ts        # 任务 API + EventSource 订阅
-│       │   └── sse.ts         # 旧版 fetch SSE 解析（保留但当前未引用）
+│       ├── api/jobs.ts        # 任务 API + EventSource 订阅
 │       ├── hooks/useReview.ts # 前端审查状态机：排队 / 运行 / 取消 / 重连
 │       ├── types/events.ts    # 事件与任务快照类型
 │       ├── components/        # 输入、时间线、报告、历史、状态徽标等组件
 │       └── lib/               # localStorage 历史与代码高亮
+├── docs/
+│   └── CodeGuardian_面试问题与参考答案.docx  # 36 个面试问题与参考答案
 ├── Dockerfile                 # api / mcp-server 共用后端镜像
 ├── docker-compose.yml         # web / api / mcp-server 三服务编排
 ├── requirements.txt
@@ -622,6 +622,12 @@ docker compose up -d --build web
 - **并发治理（P1 / P2 / P3）**：有界 FIFO 队列 + 执行信号量 + `429 + Retry-After`；事件 `seq`、环形历史与 `Last-Event-ID` 重连；前端任务化、排队位置、取消和断线重连提示。
 - **任务化 SSE**：任务状态查询、队列位置推送、多订阅者与断开不取消任务（新接口）。
 - **证据可信度**：MCP 工具事实与模型解释分层；四段式报告、输出校验与覆盖率约束。
+
+---
+
+## 面试资料
+
+- [CodeGuardian 面试问题与参考答案（Word）](docs/CodeGuardian_面试问题与参考答案.docx)：6 个分类、36 个高频问题及参考答案，附关键数字速记与回答红线。
 
 ---
 

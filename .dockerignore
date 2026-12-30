@@ -6,5 +6,6 @@ __pycache__/
 venv/
 .env
 *.md
+*.docx
+docs/
 _dsh*
-_ac l_probe.txt
